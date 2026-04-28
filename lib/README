@@ -1,0 +1,240 @@
+
+This directory is intended for project specific (private) libraries.
+PlatformIO will compile them to static libraries and link into the executable file.
+
+The source code of each library should be placed in a separate directory
+("lib/your_library_name/[Code]").
+
+For example, see the structure of the following example libraries `Foo` and `Bar`:
+
+|--lib
+|  |
+|  |--Bar
+|  |  |--docs
+|  |  |--examples
+|  |  |--src
+|  |     |- Bar.c
+|  |     |- Bar.h
+|  |  |- library.json (optional. for custom build options, etc) https://docs.platformio.org/page/librarymanager/config.html
+|  |
+|  |--Foo
+|  |  |- Foo.c
+|  |  |- Foo.h
+|  |
+|  |- README --> THIS FILE
+|
+|- platformio.ini
+|--src
+   |- main.c
+
+Example contents of `src/main.c` using Foo and Bar:
+```
+#include <Foo.h>
+#include <Bar.h>
+
+int main (void)
+{
+  ...
+}
+
+```
+#include <Arduino.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+
+// --- CONFIGURACIÓN WIFI Y MQTT ---
+const char* ssid = "pc_will";
+const char* password = "12345678ty";
+const char* mqtt_server = "broker.hivemq.com";
+const char* sensorIdUnico = "ESP32_ANILLO3_CALLE5";
+String topicNivel = "/canales/" + String(sensorIdUnico) + "/nivel";
+
+// --- PINES HARDWARE ---
+const int TRIGGER_PIN = 4;
+const int ECHO_PIN = 18;
+
+// --- CALIBRACIÓN ---
+float DISTANCIA_FONDO = 0;
+const float PROFUNDIDAD_CANAL = 20.0;
+
+// --- FILTRO DE ESTABILIDAD ---
+// Buffer circular con las últimas N lecturas válidas
+const int BUFFER_SIZE = 10;
+float bufferLecturas[BUFFER_SIZE];
+int bufferIndex = 0;
+bool bufferLleno = false;
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+// Lectura directa ultrasonido (sin NewPing, confiable en ESP32)
+float leerDistanciaCm() {
+  digitalWrite(TRIGGER_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIGGER_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIGGER_PIN, LOW);
+
+  long duracion = pulseIn(ECHO_PIN, HIGH, 30000);
+  if (duracion == 0) return -1;
+  return (duracion * 0.0343) / 2.0;
+}
+
+// Ordenar array para sacar la mediana
+float obtenerMediana(float arr[], int n) {
+  // Copia para no modificar el original
+  float copia[n];
+  for (int i = 0; i < n; i++) copia[i] = arr[i];
+
+  // Bubble sort (n es pequeño, no importa rendimiento)
+  for (int i = 0; i < n - 1; i++) {
+    for (int j = 0; j < n - i - 1; j++) {
+      if (copia[j] > copia[j + 1]) {
+        float tmp = copia[j];
+        copia[j] = copia[j + 1];
+        copia[j + 1] = tmp;
+      }
+    }
+  }
+  return copia[n / 2];
+}
+
+// Tomar UNA lectura estable (mediana de 7 pulsos, descartando extremos)
+float leerDistanciaEstable() {
+  float muestras[7];
+  int count = 0;
+
+  for (int i = 0; i < 7; i++) {
+    float d = leerDistanciaCm();
+    if (d > 0 && d < 400) { // Rango válido: 1-400cm
+      muestras[count++] = d;
+    }
+    delay(30);
+  }
+
+  if (count < 3) return -1; // Muy pocas lecturas válidas
+  return obtenerMediana(muestras, count);
+}
+
+void setup_wifi() {
+  Serial.println("\n╔═══════════════════════════════╗");
+  Serial.println("║   SIAT-CD - HARDWARE ESP32    ║");
+  Serial.println("╚═══════════════════════════════╝");
+  Serial.print("WiFi: ");
+  Serial.println(ssid);
+
+  WiFi.begin(ssid, password);
+  int intentos = 0;
+  while (WiFi.status() != WL_CONNECTED && intentos < 40) {
+    delay(500);
+    Serial.print(".");
+    intentos++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n✅ WiFi OK | IP: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\n❌ WiFi FALLÓ");
+  }
+}
+
+void reconnect() {
+  if (!client.connected()) {
+    if (client.connect(sensorIdUnico)) {
+      Serial.println("✅ MQTT OK");
+    }
+  }
+}
+
+void calibrar() {
+  Serial.println("\n🔧 CALIBRANDO (no muevas nada frente al sensor)...");
+  float suma = 0;
+  int validas = 0;
+
+  for (int i = 0; i < 15; i++) {
+    float d = leerDistanciaEstable();
+    if (d > 0) {
+      Serial.printf("  Cal #%d: %.1f cm\n", i + 1, d);
+      suma += d;
+      validas++;
+    }
+    delay(200);
+  }
+
+  if (validas >= 5) {
+    DISTANCIA_FONDO = suma / validas;
+    Serial.printf("✅ FONDO = %.1f cm | Canal lleno a %.1f cm del sensor\n\n",
+                  DISTANCIA_FONDO, DISTANCIA_FONDO - PROFUNDIDAD_CANAL);
+  } else {
+    DISTANCIA_FONDO = 150.0;
+    Serial.println("⚠️ Calibración parcial → FONDO = 150.0 cm\n");
+  }
+
+  // Llenar buffer inicial con la distancia del fondo
+  for (int i = 0; i < BUFFER_SIZE; i++) {
+    bufferLecturas[i] = DISTANCIA_FONDO;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(TRIGGER_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  setup_wifi();
+  client.setServer(mqtt_server, 1883);
+  calibrar();
+}
+
+void loop() {
+  reconnect();
+  client.loop();
+
+  // 1. Lectura estable (mediana de 7 pulsos)
+  float distancia = leerDistanciaEstable();
+
+  if (distancia < 0) {
+    Serial.println("⚠️ Sin eco válido");
+    delay(2000);
+    return;
+  }
+
+  // 2. Agregar al buffer circular
+  bufferLecturas[bufferIndex] = distancia;
+  bufferIndex = (bufferIndex + 1) % BUFFER_SIZE;
+  if (bufferIndex == 0) bufferLleno = true;
+
+  // 3. Calcular la MEDIANA del buffer (elimina picos aleatorios)
+  int n = bufferLleno ? BUFFER_SIZE : bufferIndex;
+  if (n < 3) {
+    delay(500);
+    return; // Esperar más lecturas
+  }
+
+  float distanciaFiltrada = obtenerMediana(bufferLecturas, n);
+
+  // 4. Calcular nivel y porcentaje
+  float nivel_cm = DISTANCIA_FONDO - distanciaFiltrada;
+  if (nivel_cm < 0) nivel_cm = 0;
+
+  float capacidad_pct = (nivel_cm / PROFUNDIDAD_CANAL) * 100.0;
+  if (capacidad_pct > 100.0) capacidad_pct = 100.0;
+
+  // 5. Monitor Serie
+  Serial.printf("📡 Raw=%.1f | Filtrada=%.1f | Nivel=%.1f cm → %d%%\n",
+                distancia, distanciaFiltrada, nivel_cm, (int)capacidad_pct);
+
+  // 6. Publicar MQTT
+  StaticJsonDocument<128> doc;
+  doc["nivel_cm"] = round(nivel_cm * 100) / 100.0;
+  doc["capacidad_pct"] = (int)capacidad_pct;
+
+  char buffer[128];
+  serializeJson(doc, buffer);
+
+  if (client.connected()) {
+    client.publish(topicNivel.c_str(), buffer);
+  }
+
+  delay(2000);
+}
